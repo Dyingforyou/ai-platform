@@ -15,6 +15,13 @@
       "when": 1787664000000,
       "tag": "0001_agent_access_and_chat_modes",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1787750400000,
+      "tag": "0002_encrypted_model_credentials",
+      "breakpoints": true
     }
   ]
 }

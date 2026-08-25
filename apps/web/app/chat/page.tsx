@@ -36,7 +36,7 @@ export default function Chat() {
   const [showCreate, setShowCreate] = useState(false);
   const [selectedSkills, setSelectedSkills] = useState<string[]>([]);
   const [selectedModel, setSelectedModel] = useState("");
-  const endRef = useRef<HTMLDivElement>(null);
+  const feedRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     void Promise.all([
@@ -55,7 +55,8 @@ export default function Chat() {
   }, []);
 
   useEffect(() => {
-    endRef.current?.scrollIntoView({ behavior: "smooth" });
+    const feed = feedRef.current;
+    if (feed) feed.scrollTo({ top: feed.scrollHeight, behavior: "smooth" });
   }, [messages, stream]);
 
   async function open(id: string) {
@@ -174,7 +175,7 @@ export default function Chat() {
             <Link className="icon-button" href="/agents" aria-label="智能体广场">•••</Link>
           </header>
 
-          <div className={`message-feed ${!messages.length && !stream ? "empty" : ""}`}>
+          <div ref={feedRef} className={`message-feed ${!messages.length && !stream ? "empty" : ""}`}>
             {!messages.length && !stream && !loading && (
               <div className="welcome-state">
                 <div className="welcome-orb">✦</div>
@@ -209,7 +210,6 @@ export default function Chat() {
               </article>
             )}
             {error && <p className="error notice">{error}</p>}
-            <div ref={endRef} />
           </div>
 
           <form className="composer" onSubmit={send}>

@@ -36,25 +36,32 @@ test("login, stream chat, and restore messages after refresh", async ({ page, co
   await page.getByPlaceholder("输入消息…").fill("hello");
   await page.getByRole("button", { name: "Send" }).click();
   await expect(page.getByText("Fake AI response")).toBeVisible();
+  for (let index = 0; index < 35; index += 1) messages.push({ id: `history-${index}`, role: "assistant", content: { text: `历史消息 ${index}：这是一段用于验证独立滚动容器的较长内容。` } });
   await page.reload();
   await expect(page.getByText("Fake AI response")).toBeVisible();
+  await expect.poll(() => page.locator(".message-feed").evaluate((element) => element.scrollHeight > element.clientHeight && element.scrollTop > 0)).toBe(true);
+  expect(await page.evaluate(() => document.documentElement.scrollHeight <= window.innerHeight + 1)).toBe(true);
 });
 
-test("admin configures and tests a local model", async ({ page, context }) => {
+test("admin configures and tests a DeepSeek-compatible external model", async ({ page, context }) => {
   await context.addCookies([{ name: "eai_csrf", value: "x", domain: "127.0.0.1", path: "/" }]);
   let models: Array<Record<string, unknown>> = [];
+  let submitted: Record<string, unknown> = {};
   await page.route("**/api/v1/**", async (route) => {
     const url = route.request().url(); const method = route.request().method();
     if (url.endsWith("/models") && method === "GET") return route.fulfill({ json: models });
-    if (url.endsWith("/admin/models") && method === "POST") { models = [{ id: "m1", name: "Qwen Local", base_url: "http://vllm:8000/v1", model_name: "Qwen3" }]; return route.fulfill({ json: models[0] }); }
+    if (url.endsWith("/admin/models") && method === "POST") { submitted = route.request().postDataJSON(); models = [{ id: "m1", name: "DeepSeek", provider: "deepseek", base_url: submitted.baseUrl, model_name: submitted.modelName, has_api_key: true }]; return route.fulfill({ json: models[0] }); }
     if (url.endsWith("/test")) return route.fulfill({ json: { ok: true, latencyMs: 12 } });
     return route.fulfill({ json: {} });
   });
   await page.goto("/settings/models");
-  await page.getByPlaceholder("Name", { exact: true }).fill("Qwen Local");
-  await page.getByPlaceholder("http://localhost:8000/v1").fill("http://vllm:8000/v1");
-  await page.getByPlaceholder("Model name").fill("Qwen3");
+  await page.getByLabel("服务提供商").selectOption("deepseek");
+  await expect(page.getByPlaceholder("http://localhost:8000/v1")).toHaveValue("https://api.deepseek.com/v1");
+  await page.getByPlaceholder("Name", { exact: true }).fill("DeepSeek");
+  await expect(page.getByPlaceholder("Model name")).toHaveValue("deepseek-chat");
+  await page.getByPlaceholder("输入供应商 API Key").fill("sk-browser-secret");
   await page.getByRole("button", { name: "添加模型" }).click();
+  expect(submitted).toMatchObject({ provider: "deepseek", baseUrl: "https://api.deepseek.com/v1", modelName: "deepseek-chat", apiKey: "sk-browser-secret" });
   await page.getByRole("button", { name: "Test Connection" }).click();
   await expect(page.getByText("连接成功：12ms")).toBeVisible();
 });

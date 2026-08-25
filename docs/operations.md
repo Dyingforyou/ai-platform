@@ -21,4 +21,8 @@ After restore, run `pnpm db:migrate`, restart API/agentd/Web, and verify `/api/v
 
 ## Production baseline
 
-Change seed passwords and `COOKIE_SECRET`, use HTTPS, restrict PostgreSQL network access, set `NODE_ENV=production`, and inject model credentials through `MODEL_API_KEY_<MODEL_ID>`-style environment references.
+Change seed passwords, `COOKIE_SECRET`, and `MODEL_CREDENTIAL_KEY`; use HTTPS, restrict PostgreSQL network access, and set `NODE_ENV=production`.
+
+## External model credentials
+
+Set `MODEL_CREDENTIAL_KEY` to an independent random secret of at least 32 characters before adding external model API keys. Keys entered in the administration UI are encrypted with AES-256-GCM and only decrypted inside the API process when testing or invoking a model. Back up this key separately from PostgreSQL. Losing it makes stored provider credentials unrecoverable; rotating it currently requires re-entering every external API key. Environment-variable references remain supported for secret-manager based deployments.

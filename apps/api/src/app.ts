@@ -1,7 +1,7 @@
 import cookie from "@fastify/cookie";
 import multipart from "@fastify/multipart";
 import rateLimit from "@fastify/rate-limit";
-import { createHash, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { dirname, resolve, sep } from "node:path";
 import Fastify, {
@@ -77,6 +77,36 @@ class RunEvents {
 const eventName = (e: RuntimeEvent) =>
   e.type === "runtime.error" ? "run.failed" : e.type;
 
+function credentialBox(secret: string) {
+  const key = createHash("sha256").update(secret).digest();
+  return {
+    encrypt(value: string) {
+      const iv = randomBytes(12);
+      const cipher = createCipheriv("aes-256-gcm", key, iv);
+      const encrypted = Buffer.concat([cipher.update(value, "utf8"), cipher.final()]);
+      return `${iv.toString("base64url")}.${cipher.getAuthTag().toString("base64url")}.${encrypted.toString("base64url")}`;
+    },
+    decrypt(value?: unknown) {
+      if (typeof value !== "string" || !value) return undefined;
+      const [iv, tag, encrypted] = value.split(".");
+      if (!iv || !tag || !encrypted) throw new Error("MODEL_CREDENTIAL_INVALID");
+      const decipher = createDecipheriv("aes-256-gcm", key, Buffer.from(iv, "base64url"));
+      decipher.setAuthTag(Buffer.from(tag, "base64url"));
+      return Buffer.concat([decipher.update(Buffer.from(encrypted, "base64url")), decipher.final()]).toString("utf8");
+    },
+  };
+}
+
+function publicModel(model: Record<string, unknown> | undefined) {
+  if (!model) return model;
+  const hasApiKey = Boolean(model.api_key_encrypted || model.apiKeyEncrypted || model.api_key_ref);
+  const safe = { ...model };
+  delete safe.api_key_encrypted;
+  delete safe.apiKeyEncrypted;
+  delete safe.apiKey;
+  return { ...safe, has_api_key: hasApiKey };
+}
+
 export interface AppOptions {
   repository?: PlatformRepository;
   runtime?: RuntimeAdapter;
@@ -86,6 +116,7 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
   const app = Fastify({ logger: true, bodyLimit: 2 * 1024 * 1024 });
   const repo = options.repository;
   const runtime = options.runtime ?? new FakeRuntimeAdapter();
+  const credentials = credentialBox(process.env.MODEL_CREDENTIAL_KEY ?? options.cookieSecret ?? process.env.COOKIE_SECRET ?? "development-model-credential-key-change-me");
   const bus = new RunEvents();
   const active = new Map<string, { session: RuntimeSession; runId: string }>();
   app.register(cookie, {
@@ -195,26 +226,31 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
     return repo.setUserAgentAccess((req.params as { id: string }).id, agentIds, req.currentUser!.id);
   });
   app.get("/api/v1/models", async () => repo.listModels());
-  app.post("/api/v1/admin/models", { preHandler: admin }, async (req) =>
-    repo.createModel(
-      z
+  app.post("/api/v1/admin/models", { preHandler: admin }, async (req) => {
+    const body = z
         .object({
           name: z.string().min(1),
+          provider: z.enum(["local", "deepseek", "dashscope", "siliconflow", "custom"]).default("custom"),
           baseUrl: z.string().url(),
           modelName: z.string().min(1),
+          apiKey: z.string().min(1).optional(),
           apiKeyRef: z.string().optional(),
           contextWindow: z.number().int().positive().optional(),
           enabled: z.boolean().default(true),
         })
-        .parse(req.body),
-    ),
-  );
-  app.patch("/api/v1/admin/models/:id", { preHandler: admin }, async (req) =>
-    repo.updateModel(
+        .parse(req.body);
+    const { apiKey, ...configuration } = body;
+    return publicModel(await repo.createModel({ ...configuration, apiKeyEncrypted: apiKey ? credentials.encrypt(apiKey) : undefined }));
+  });
+  app.patch("/api/v1/admin/models/:id", { preHandler: admin }, async (req) => {
+    const body = z.record(z.string(), z.unknown()).parse(req.body);
+    if (typeof body.apiKey === "string" && body.apiKey) body.apiKeyEncrypted = credentials.encrypt(body.apiKey);
+    delete body.apiKey;
+    return publicModel(await repo.updateModel(
       (req.params as { id: string }).id,
-      z.record(z.string(), z.unknown()).parse(req.body),
-    ),
-  );
+      body,
+    ));
+  });
   app.post(
     "/api/v1/admin/models/:id/test",
     { preHandler: admin },
@@ -222,9 +258,9 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
       const m = await repo.model((req.params as { id: string }).id);
       if (!m) throw new Error("NOT_FOUND");
       const started = Date.now();
-      const key = m.api_key_ref
+      const key = credentials.decrypt(m.api_key_encrypted) ?? (m.api_key_ref
         ? process.env[String(m.api_key_ref)]
-        : undefined;
+        : undefined);
       const response = await fetch(
         `${String(m.base_url).replace(/\/$/, "")}/chat/completions`,
         {
@@ -420,7 +456,7 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
           id: c.model_id,
           modelName: c.model_endpoint_name,
           baseUrl: c.base_url,
-          apiKey: c.api_key_ref ? process.env[c.api_key_ref] : undefined,
+          apiKey: credentials.decrypt(c.api_key_encrypted) ?? (c.api_key_ref ? process.env[c.api_key_ref] : undefined),
         },
         skills: skills.map((s) => ({
           id: s.id,
