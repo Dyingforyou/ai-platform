@@ -1,0 +1,53 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: enterprise_ai
+      POSTGRES_USER: enterprise_ai
+      POSTGRES_PASSWORD: enterprise_ai_dev
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U enterprise_ai -d enterprise_ai"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - enterprise_ai_postgres:/var/lib/postgresql/data
+  mock-openai:
+    build: ./deploy/mock-openai
+    ports: ["4010:4010"]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:4010/v1/models"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+  api:
+    build: .
+    environment:
+      DATABASE_URL: postgresql://enterprise_ai:enterprise_ai_dev@postgres:5432/enterprise_ai
+      COOKIE_SECRET: change-this-development-cookie-secret
+      RUNTIME_MODE: pi
+      SKILL_STORE_DIR: /data/skills
+      RUNTIME_DATA_DIR: /data/runtime
+    command: ["sh", "-c", "pnpm db:migrate && pnpm db:seed && pnpm --filter @enterprise-ai/api start"]
+    ports: ["3001:3001"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      mock-openai: { condition: service_healthy }
+    volumes: ["enterprise_ai_skills:/data/skills", "enterprise_ai_runtime:/data/runtime"]
+  agentd:
+    build: .
+    command: ["pnpm", "--filter", "@enterprise-ai/agentd", "start"]
+    ports: ["3002:3002"]
+  web:
+    build: .
+    environment: { API_INTERNAL_URL: "http://api:3001" }
+    command: ["pnpm", "--filter", "@enterprise-ai/web", "start"]
+    ports: ["3000:3000"]
+    depends_on: [api]
+
+volumes:
+  enterprise_ai_postgres:
+  enterprise_ai_skills:
+  enterprise_ai_runtime:

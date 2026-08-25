@@ -1,0 +1,1 @@
+{"name":"@enterprise-ai/skills","version":"0.0.0","private":true,"type":"module","exports":"./src/index.ts","scripts":{"typecheck":"tsc -p tsconfig.json --noEmit"},"dependencies":{"gray-matter":"^4.0.3","zod":"^4.1.5"}}

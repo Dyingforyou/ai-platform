@@ -1,0 +1,505 @@
+import cookie from "@fastify/cookie";
+import multipart from "@fastify/multipart";
+import rateLimit from "@fastify/rate-limit";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdir, writeFile } from "node:fs/promises";
+import { dirname, resolve, sep } from "node:path";
+import Fastify, {
+  type FastifyInstance,
+  type FastifyReply,
+  type FastifyRequest,
+} from "fastify";
+import matter from "gray-matter";
+import JSZip from "jszip";
+import { verify } from "argon2";
+import { z } from "zod";
+import { FakeRuntimeAdapter } from "@enterprise-ai/testkit";
+import type {
+  RuntimeAdapter,
+  RuntimeEvent,
+  RuntimeMessage,
+  RuntimeSession,
+} from "@enterprise-ai/runtime-api";
+import type { PlatformRepository } from "./repository.js";
+
+type User = {
+  id: string;
+  username: string;
+  display_name: string;
+  role: string;
+};
+declare module "fastify" {
+  interface FastifyRequest {
+    currentUser: User | undefined;
+  }
+}
+const errors: Record<string, number> = {
+  UNAUTHORIZED: 401,
+  FORBIDDEN: 403,
+  NOT_FOUND: 404,
+  VALIDATION_ERROR: 400,
+  CONVERSATION_BUSY: 409,
+  RUN_NOT_FOUND: 404,
+  MODEL_UNAVAILABLE: 503,
+  SKILL_INVALID: 400,
+  INTERNAL_ERROR: 500,
+};
+class RunEvents {
+  private streams = new Map<
+    string,
+    {
+      events: RuntimeEvent[];
+      listeners: Set<(e: RuntimeEvent) => void>;
+      done: boolean;
+    }
+  >();
+  state(id: string) {
+    let s = this.streams.get(id);
+    if (!s) {
+      s = { events: [], listeners: new Set(), done: false };
+      this.streams.set(id, s);
+    }
+    return s;
+  }
+  emit(id: string, e: RuntimeEvent) {
+    const s = this.state(id);
+    s.events.push(e);
+    if (e.type === "run.completed" || e.type === "runtime.error") s.done = true;
+    for (const l of s.listeners) l(e);
+  }
+}
+const eventName = (e: RuntimeEvent) =>
+  e.type === "runtime.error" ? "run.failed" : e.type;
+
+export interface AppOptions {
+  repository?: PlatformRepository;
+  runtime?: RuntimeAdapter;
+  cookieSecret?: string;
+}
+export function buildApp(options: AppOptions = {}): FastifyInstance {
+  const app = Fastify({ logger: true, bodyLimit: 2 * 1024 * 1024 });
+  const repo = options.repository;
+  const runtime = options.runtime ?? new FakeRuntimeAdapter();
+  const bus = new RunEvents();
+  const active = new Map<string, { session: RuntimeSession; runId: string }>();
+  app.register(cookie, {
+    secret:
+      options.cookieSecret ??
+      process.env.COOKIE_SECRET ??
+      "development-cookie-secret-change-me-32",
+  });
+  app.register(multipart, { limits: { fileSize: 1024 * 1024, files: 1 } });
+  app.register(rateLimit, { global: false });
+  app.setErrorHandler((error, request, reply) => {
+    const caught = error instanceof Error ? error : new Error("Unknown error");
+    const code =
+      caught.message in errors
+        ? caught.message
+        : caught instanceof z.ZodError
+          ? "VALIDATION_ERROR"
+          : "INTERNAL_ERROR";
+    request.log.error({ err: code }, "request failed");
+    reply
+      .status(errors[code] ?? 500)
+      .send({
+        error: {
+          code,
+          message:
+            code === "INTERNAL_ERROR"
+              ? "Internal server error"
+              : caught.message,
+          requestId: request.id,
+        },
+      });
+  });
+  app.get("/health", async () => ({ service: "api", status: "ok" as const }));
+  app.get("/api/v1/health", async () => ({
+    service: "api",
+    status: "ok" as const,
+  }));
+  if (!repo) return app;
+  const repository = repo;
+  app.addHook("preHandler", async (req, reply) => {
+    if (
+      !req.url.startsWith("/api/v1") ||
+      req.url.endsWith("/health") ||
+      req.url.endsWith("/auth/login")
+    )
+      return;
+    const uid = req.unsignCookie(req.cookies.eai_session ?? "").value;
+    if (uid) req.currentUser = (await repo.userById(uid)) as User | undefined;
+    if (!req.currentUser)
+      return sendError(reply, req, "UNAUTHORIZED", "Authentication required");
+    if (["POST", "PATCH", "DELETE"].includes(req.method)) {
+      const csrf = req.headers["x-csrf-token"];
+      if (!csrf || csrf !== req.cookies.eai_csrf)
+        return sendError(reply, req, "FORBIDDEN", "CSRF token invalid");
+    }
+  });
+  const admin = async (req: FastifyRequest, reply: FastifyReply) => {
+    if (req.currentUser?.role !== "admin")
+      return sendError(reply, req, "FORBIDDEN", "Admin role required");
+  };
+  app.post(
+    "/api/v1/auth/login",
+    { config: { rateLimit: { max: 10, timeWindow: "1 minute" } } },
+    async (req, reply) => {
+      const body = z
+        .object({ username: z.string().min(1), password: z.string().min(1) })
+        .parse(req.body);
+      const u = await repo.userByUsername(body.username);
+      if (!u || !(await verify(String(u.password_hash), body.password)))
+        return sendError(reply, req, "UNAUTHORIZED", "Invalid credentials");
+      const csrf = randomBytes(24).toString("base64url");
+      reply.setCookie("eai_session", String(u.id), {
+        httpOnly: true,
+        sameSite: "strict",
+        path: "/",
+        signed: true,
+        secure: process.env.NODE_ENV === "production",
+      });
+      reply.setCookie("eai_csrf", csrf, {
+        httpOnly: false,
+        sameSite: "strict",
+        path: "/",
+        secure: process.env.NODE_ENV === "production",
+      });
+      return { user: publicUser(u), csrfToken: csrf };
+    },
+  );
+  app.post("/api/v1/auth/logout", async (_req, reply) => {
+    reply
+      .clearCookie("eai_session", { path: "/" })
+      .clearCookie("eai_csrf", { path: "/" });
+    return { ok: true };
+  });
+  app.get("/api/v1/me", async (req) => publicUser(req.currentUser!));
+  app.get("/api/v1/models", async () => repo.listModels());
+  app.post("/api/v1/admin/models", { preHandler: admin }, async (req) =>
+    repo.createModel(
+      z
+        .object({
+          name: z.string().min(1),
+          baseUrl: z.string().url(),
+          modelName: z.string().min(1),
+          apiKeyRef: z.string().optional(),
+          contextWindow: z.number().int().positive().optional(),
+          enabled: z.boolean().default(true),
+        })
+        .parse(req.body),
+    ),
+  );
+  app.patch("/api/v1/admin/models/:id", { preHandler: admin }, async (req) =>
+    repo.updateModel(
+      (req.params as { id: string }).id,
+      z.record(z.string(), z.unknown()).parse(req.body),
+    ),
+  );
+  app.post(
+    "/api/v1/admin/models/:id/test",
+    { preHandler: admin },
+    async (req) => {
+      const m = await repo.model((req.params as { id: string }).id);
+      if (!m) throw new Error("NOT_FOUND");
+      const started = Date.now();
+      const key = m.api_key_ref
+        ? process.env[String(m.api_key_ref)]
+        : undefined;
+      const response = await fetch(
+        `${String(m.base_url).replace(/\/$/, "")}/chat/completions`,
+        {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...(key ? { authorization: `Bearer ${key}` } : {}),
+          },
+          body: JSON.stringify({
+            model: m.model_name,
+            messages: [{ role: "user", content: "Reply with OK" }],
+            max_tokens: 8,
+          }),
+        },
+      ).catch(() => undefined);
+      if (!response?.ok) throw new Error("MODEL_UNAVAILABLE");
+      return { ok: true, latencyMs: Date.now() - started };
+    },
+  );
+  app.get("/api/v1/agents", async () => repo.listAgents());
+  app.get("/api/v1/agents/:id", async (req) =>
+    repo.agent((req.params as { id: string }).id),
+  );
+  app.post("/api/v1/admin/agents", { preHandler: admin }, async (req) =>
+    repo.createAgent(
+      z
+        .object({ name: z.string().min(1), description: z.string() })
+        .parse(req.body),
+    ),
+  );
+  app.post(
+    "/api/v1/admin/agents/:id/versions",
+    { preHandler: admin },
+    async (req) =>
+      repo.createAgentVersion(
+        (req.params as { id: string }).id,
+        z
+          .object({
+            modelId: z.string().uuid(),
+            systemPrompt: z.string().min(1),
+            skillVersionIds: z.array(z.string().uuid()).default([]),
+          })
+          .parse(req.body),
+      ),
+  );
+  app.post(
+    "/api/v1/admin/agents/:id/versions/:versionId/publish",
+    { preHandler: admin },
+    async (req) => {
+      const p = req.params as { id: string; versionId: string };
+      return repo.publishAgentVersion(p.id, p.versionId);
+    },
+  );
+  app.get("/api/v1/skills", async () => repo.listSkills());
+  app.get("/api/v1/skills/:id", async (req) =>
+    repo.skill((req.params as { id: string }).id),
+  );
+  app.post(
+    "/api/v1/admin/skills/import",
+    { preHandler: admin },
+    async (req) => {
+      const file = await req.file();
+      if (!file) throw new Error("SKILL_INVALID");
+      const buffer = await file.toBuffer();
+      const zip = await JSZip.loadAsync(buffer);
+      for (const path of Object.keys(zip.files))
+        if (path.startsWith("/") || path.startsWith("\\") || path.split(/[\\/]/).includes(".."))
+          throw new Error("SKILL_INVALID");
+      const entry = Object.values(zip.files).find(
+        (f) => !f.dir && f.name.endsWith("SKILL.md"),
+      );
+      if (!entry) throw new Error("SKILL_INVALID");
+      const md = await entry.async("string");
+      if (md.length > 512_000) throw new Error("SKILL_INVALID");
+      const parsed = matter(md);
+      const meta = z
+        .object({
+          name: z.string().regex(/^[a-z0-9][a-z0-9-]{1,79}$/),
+          description: z.string().min(1),
+        })
+        .parse(parsed.data);
+      const manifestEntry = Object.values(zip.files).find((f) =>
+        f.name.endsWith("enterprise.yaml"),
+      );
+      const version = String(
+        req.query && typeof req.query === "object" && "version" in req.query
+          ? (req.query as { version: string }).version
+          : "1.0.0",
+      );
+      const digest = createHash("sha256").update(buffer).digest("hex");
+      const packagePath = resolve(process.env.SKILL_STORE_DIR ?? "/tmp/enterprise-ai-skills", digest);
+      for (const item of Object.values(zip.files)) {
+        if (item.dir) continue;
+        const target = resolve(packagePath, item.name);
+        if (!target.startsWith(`${packagePath}${sep}`)) throw new Error("SKILL_INVALID");
+        await mkdir(dirname(target), { recursive: true });
+        await writeFile(target, await item.async("nodebuffer"), { mode: 0o444 });
+      }
+      return repo.importSkill({
+        key: meta.name,
+        name: meta.name,
+        description: meta.description,
+        version,
+        skillMd: md,
+        manifest: { ...(manifestEntry ? { raw: await manifestEntry.async("string") } : {}), packagePath },
+        digest,
+        userId: req.currentUser!.id,
+      });
+    },
+  );
+  app.post(
+    "/api/v1/admin/skills/:id/versions/:versionId/publish",
+    { preHandler: admin },
+    async (req) => {
+      const p = req.params as { id: string; versionId: string };
+      return repo.publishSkill(p.id, p.versionId);
+    },
+  );
+  app.post("/api/v1/conversations", async (req) => {
+    const { agentId } = z
+      .object({ agentId: z.string().uuid() })
+      .parse(req.body);
+    const c = await repo.createConversation(req.currentUser!.id, agentId);
+    if (!c) throw new Error("NOT_FOUND");
+    return c;
+  });
+  app.get("/api/v1/conversations", async (req) =>
+    repo.conversations(req.currentUser!.id),
+  );
+  app.get("/api/v1/conversations/:id", async (req) => {
+    const c = await repo.conversation(
+      (req.params as { id: string }).id,
+      req.currentUser!.id,
+    );
+    if (!c) throw new Error("NOT_FOUND");
+    return c;
+  });
+  app.delete("/api/v1/conversations/:id", async (req) => {
+    if (
+      !(await repo.deleteConversation(
+        (req.params as { id: string }).id,
+        req.currentUser!.id,
+      ))
+    )
+      throw new Error("NOT_FOUND");
+    return { ok: true };
+  });
+  app.get("/api/v1/conversations/:id/messages", async (req) => {
+    const m = await repo.messages(
+      (req.params as { id: string }).id,
+      req.currentUser!.id,
+    );
+    if (!m) throw new Error("NOT_FOUND");
+    return m;
+  });
+  app.post("/api/v1/conversations/:conversationId/runs", async (req, reply) => {
+    const p = req.params as { conversationId: string };
+    const { message } = z
+      .object({ message: z.string().min(1).max(32000) })
+      .parse(req.body);
+    const run = await repo.startRun(
+      p.conversationId,
+      req.currentUser!.id,
+      message,
+    );
+    void execute(run, req.currentUser!.id, message);
+    return reply
+      .status(202)
+      .send({ runId: run.id, eventsUrl: `/api/v1/runs/${run.id}/events` });
+  });
+  async function execute(run: any, userId: string, message: string) {
+    let session: RuntimeSession | undefined;
+    try {
+      await repository.setRun(run.id, "running");
+      const c: any = await repository.conversation(run.conversation_id, userId);
+      const history: any[] =
+        (await repository.messages(run.conversation_id, userId)) ?? [];
+      const skills: any[] = await repository.skillsForAgentVersion(
+        c.agent_version_id,
+      );
+      session = await runtime.createSession({
+        conversationId: c.id,
+        agentVersion: { id: c.agent_version_id, systemPrompt: c.system_prompt },
+        model: {
+          id: c.model_id,
+          modelName: c.model_endpoint_name,
+          baseUrl: c.base_url,
+          apiKey: c.api_key_ref ? process.env[c.api_key_ref] : undefined,
+        },
+        skills: skills.map((s) => ({
+          id: s.id,
+          versionId: s.version_id,
+          name: s.name,
+          description: s.description,
+          skillMd: s.skill_md,
+          sourceDir: s.manifest_json?.packagePath,
+        })),
+        history: history
+          .slice(0, -1)
+          .filter((m) => typeof m.content?.text === "string")
+          .map(
+            (m) => ({ role: m.role, text: m.content.text }) as RuntimeMessage,
+          ),
+      });
+      active.set(run.id, { session, runId: run.id });
+      let text = "";
+      for await (const event of runtime.run(session, {
+        runId: run.id,
+        message,
+      })) {
+        bus.emit(run.id, event);
+        if (event.type === "assistant.delta") text += event.delta;
+        if (event.type === "assistant.completed") text = event.text;
+        if (event.type === "skill.used")
+          await repository.saveSkillUse(run.id, event.skillId, event.skillVersionId);
+      }
+      const latest = await repository.run(run.id, userId);
+      if (latest?.status === "cancelled") return;
+      await repository.saveAssistant(run.id, text);
+      await repository.setRun(run.id, "completed");
+    } catch (error) {
+      await repository.setRun(
+        run.id,
+        "failed",
+        "RUNTIME_ERROR",
+        error instanceof Error ? error.message : "Runtime failed",
+      );
+      bus.emit(run.id, {
+        type: "runtime.error",
+        runId: run.id,
+        code: "RUNTIME_ERROR",
+        message: "Runtime failed",
+      });
+    } finally {
+      if (session) await runtime.dispose(session);
+      active.delete(run.id);
+    }
+  }
+  app.get("/api/v1/runs/:runId", async (req) => {
+    const r = await repo.run(
+      (req.params as { runId: string }).runId,
+      req.currentUser!.id,
+    );
+    if (!r) throw new Error("RUN_NOT_FOUND");
+    return r;
+  });
+  app.post("/api/v1/runs/:runId/cancel", async (req) => {
+    const id = (req.params as { runId: string }).runId;
+    const r = await repo.run(id, req.currentUser!.id);
+    if (!r) throw new Error("RUN_NOT_FOUND");
+    const a = active.get(id);
+    if (a) await runtime.abort(a.session, id);
+    await repo.setRun(id, "cancelled");
+    return { ok: true };
+  });
+  app.get("/api/v1/runs/:runId/events", async (req, reply) => {
+    const id = (req.params as { runId: string }).runId;
+    if (!(await repo.run(id, req.currentUser!.id)))
+      throw new Error("RUN_NOT_FOUND");
+    reply.hijack();
+    reply.raw.writeHead(200, {
+      "content-type": "text/event-stream",
+      "cache-control": "no-cache",
+      connection: "keep-alive",
+    });
+    const state = bus.state(id);
+    const write = (e: RuntimeEvent) =>
+      reply.raw.write(`event: ${eventName(e)}\ndata: ${JSON.stringify(e)}\n\n`);
+    state.events.forEach(write);
+    if (state.done) {
+      reply.raw.end();
+      return;
+    }
+    state.listeners.add(write);
+    req.raw.on("close", () => state.listeners.delete(write));
+  });
+  return app;
+}
+function publicUser(u: any) {
+  return {
+    id: u.id,
+    username: u.username,
+    displayName: u.display_name,
+    role: u.role,
+    status: u.status,
+    createdAt: u.created_at,
+  };
+}
+function sendError(
+  reply: FastifyReply,
+  req: FastifyRequest,
+  code: string,
+  message: string,
+) {
+  return reply
+    .status(errors[code] ?? 500)
+    .send({ error: { code, message, requestId: req.id } });
+}

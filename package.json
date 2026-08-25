@@ -1,0 +1,30 @@
+{
+  "name": "enterprise-ai-platform",
+  "version": "0.0.0",
+  "private": true,
+  "packageManager": "pnpm@10.15.0",
+  "engines": { "node": ">=22.19" },
+  "scripts": {
+    "dev": "pnpm --parallel --filter @enterprise-ai/web --filter @enterprise-ai/api --filter @enterprise-ai/agentd dev",
+    "build": "pnpm -r --if-present build",
+    "db:migrate": "pnpm --filter @enterprise-ai/db db:migrate",
+    "db:seed": "pnpm --filter @enterprise-ai/db db:seed",
+    "lint": "eslint .",
+    "typecheck": "pnpm -r --if-present typecheck",
+    "test": "vitest run",
+    "test:integration": "vitest run --passWithNoTests tests/integration",
+    "test:e2e": "NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost playwright test"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.34.0",
+    "@next/eslint-plugin-next": "^15.5.2",
+    "@playwright/test": "^1.55.0",
+    "@types/node": "^22.18.0",
+    "@electric-sql/pglite": "^0.3.14",
+    "eslint": "^9.34.0",
+    "globals": "^16.3.0",
+    "typescript": "^5.9.2",
+    "typescript-eslint": "^8.41.0",
+    "vitest": "^3.2.4"
+  }
+}

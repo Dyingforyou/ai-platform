@@ -1,0 +1,1 @@
+{"name":"@enterprise-ai/runtime-pi","version":"0.0.0","private":true,"type":"module","exports":"./src/index.ts","scripts":{"typecheck":"tsc -p tsconfig.json --noEmit"},"dependencies":{"@earendil-works/pi-coding-agent":"0.84.3","@enterprise-ai/runtime-api":"workspace:*"}}
