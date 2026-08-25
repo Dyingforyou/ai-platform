@@ -2,11 +2,16 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import type { ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
+import { api } from "../lib/api";
 
-const navigation = [
-  { href: "/chat", label: "对话", icon: "✦" },
-  { href: "/settings/agents", label: "智能体", icon: "◇" },
+const userNavigation = [
+  { href: "/chat", label: "普通对话", icon: "✦" },
+  { href: "/agents", label: "智能体广场", icon: "◇" },
+];
+const adminNavigation = [
+  { href: "/admin/users", label: "用户与权限", icon: "◎" },
+  { href: "/settings/agents", label: "智能体管理", icon: "◇" },
   { href: "/settings/models", label: "模型", icon: "⬡" },
   { href: "/settings/skills", label: "技能", icon: "⌁" },
 ];
@@ -25,12 +30,15 @@ export function Brand() {
 
 export function AppShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
+  const [role, setRole] = useState<string>();
+  useEffect(() => { void api<{ role: string }>("/me").then((user) => setRole(user.role)).catch(() => undefined); }, []);
+  const navigation = role === "admin" ? [...userNavigation, ...adminNavigation] : userNavigation;
   return (
     <div className="app-shell">
       <aside className="app-sidebar">
         <Brand />
         <nav aria-label="主导航">
-          <span className="nav-label">工作空间</span>
+          <span className="nav-label">{role === "admin" ? "工作空间与管理" : "工作空间"}</span>
           {navigation.map((item) => (
             <Link
               href={item.href}

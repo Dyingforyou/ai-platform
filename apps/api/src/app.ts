@@ -11,7 +11,7 @@ import Fastify, {
 } from "fastify";
 import matter from "gray-matter";
 import JSZip from "jszip";
-import { verify } from "argon2";
+import { hash, verify } from "argon2";
 import { z } from "zod";
 import { FakeRuntimeAdapter } from "@enterprise-ai/testkit";
 import type {
@@ -136,7 +136,7 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
     if (uid) req.currentUser = (await repo.userById(uid)) as User | undefined;
     if (!req.currentUser)
       return sendError(reply, req, "UNAUTHORIZED", "Authentication required");
-    if (["POST", "PATCH", "DELETE"].includes(req.method)) {
+    if (["POST", "PUT", "PATCH", "DELETE"].includes(req.method)) {
       const csrf = req.headers["x-csrf-token"];
       if (!csrf || csrf !== req.cookies.eai_csrf)
         return sendError(reply, req, "FORBIDDEN", "CSRF token invalid");
@@ -180,6 +180,20 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
     return { ok: true };
   });
   app.get("/api/v1/me", async (req) => publicUser(req.currentUser!));
+  app.get("/api/v1/admin/users", { preHandler: admin }, async () => repo.listUsers());
+  app.post("/api/v1/admin/users", { preHandler: admin }, async (req) => {
+    const body = z.object({ username: z.string().min(2).max(80), displayName: z.string().min(1).max(160), role: z.enum(["admin", "user"]), password: z.string().min(8) }).parse(req.body);
+    return repo.createUser({ ...body, passwordHash: await hash(body.password, { type: 2 }) });
+  });
+  app.patch("/api/v1/admin/users/:id", { preHandler: admin }, async (req) => {
+    const body = z.object({ displayName: z.string().min(1).optional(), role: z.enum(["admin", "user"]).optional(), status: z.enum(["active", "disabled"]).optional(), password: z.string().min(8).optional() }).parse(req.body);
+    return repo.updateUser((req.params as { id: string }).id, { ...body, passwordHash: body.password ? await hash(body.password, { type: 2 }) : undefined });
+  });
+  app.get("/api/v1/admin/users/:id/agents", { preHandler: admin }, async (req) => repo.userAgentAccess((req.params as { id: string }).id));
+  app.put("/api/v1/admin/users/:id/agents", { preHandler: admin }, async (req) => {
+    const { agentIds } = z.object({ agentIds: z.array(z.string().uuid()) }).parse(req.body);
+    return repo.setUserAgentAccess((req.params as { id: string }).id, agentIds, req.currentUser!.id);
+  });
   app.get("/api/v1/models", async () => repo.listModels());
   app.post("/api/v1/admin/models", { preHandler: admin }, async (req) =>
     repo.createModel(
@@ -230,10 +244,15 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
       return { ok: true, latencyMs: Date.now() - started };
     },
   );
-  app.get("/api/v1/agents", async () => repo.listAgents());
-  app.get("/api/v1/agents/:id", async (req) =>
-    repo.agent((req.params as { id: string }).id),
-  );
+  app.get("/api/v1/agents", async (req) => repo.listAgents(req.currentUser!.id, req.currentUser!.role === "admin"));
+  app.get("/api/v1/admin/agents", { preHandler: admin }, async () => repo.listAgents(undefined, true));
+  app.get("/api/v1/agents/:id", async (req) => {
+    const id = (req.params as { id: string }).id;
+    const allowed = await repo.listAgents(req.currentUser!.id, req.currentUser!.role === "admin");
+    const agent = Array.from(allowed as unknown as Array<{ id: string }>).find((item) => item.id === id);
+    if (!agent) throw new Error("NOT_FOUND");
+    return agent;
+  });
   app.post("/api/v1/admin/agents", { preHandler: admin }, async (req) =>
     repo.createAgent(
       z
@@ -330,10 +349,13 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
     },
   );
   app.post("/api/v1/conversations", async (req) => {
-    const { agentId } = z
-      .object({ agentId: z.string().uuid() })
-      .parse(req.body);
-    const c = await repo.createConversation(req.currentUser!.id, agentId);
+    const body = z.union([
+      z.object({ type: z.literal("general"), modelId: z.string().uuid(), skillVersionIds: z.array(z.string().uuid()).default([]) }),
+      z.object({ type: z.literal("agent").optional(), agentId: z.string().uuid() }),
+    ]).parse(req.body);
+    const c = "agentId" in body
+      ? await repo.createAgentConversation(req.currentUser!.id, body.agentId, req.currentUser!.role === "admin")
+      : await repo.createGeneralConversation(req.currentUser!.id, body);
     if (!c) throw new Error("NOT_FOUND");
     return c;
   });
@@ -388,12 +410,12 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
       const c: any = await repository.conversation(run.conversation_id, userId);
       const history: any[] =
         (await repository.messages(run.conversation_id, userId)) ?? [];
-      const skills: any[] = await repository.skillsForAgentVersion(
-        c.agent_version_id,
-      );
+      const skills: any[] = c.type === "general"
+        ? await repository.skillsForConversation(c.id)
+        : await repository.skillsForAgentVersion(c.agent_version_id);
       session = await runtime.createSession({
         conversationId: c.id,
-        agentVersion: { id: c.agent_version_id, systemPrompt: c.system_prompt },
+        agentVersion: { id: c.agent_version_id ?? `general:${c.id}`, systemPrompt: c.system_prompt },
         model: {
           id: c.model_id,
           modelName: c.model_endpoint_name,
