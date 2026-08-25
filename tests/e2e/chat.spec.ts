@@ -26,9 +26,11 @@ test("login, stream chat, and restore messages after refresh", async ({ page, co
     return route.fulfill({ json: { ok: true } });
   });
   await page.goto("/login");
+  await page.getByPlaceholder("请输入用户名").fill("alice");
+  await page.getByPlaceholder("请输入密码").fill("ChangeMe123!");
   await page.getByRole("button", { name: "登录" }).click();
   await expect(page).toHaveURL(/chat/, { timeout: 30_000 });
-  await page.getByRole("button", { name: /New Chat/ }).click();
+  await page.getByRole("button", { name: /新建对话/ }).click();
   await page.getByPlaceholder("输入消息…").fill("hello");
   await page.getByRole("button", { name: "Send" }).click();
   await expect(page.getByText("Fake AI response")).toBeVisible();
@@ -50,7 +52,7 @@ test("admin configures and tests a local model", async ({ page, context }) => {
   await page.getByPlaceholder("Name", { exact: true }).fill("Qwen Local");
   await page.getByPlaceholder("http://localhost:8000/v1").fill("http://vllm:8000/v1");
   await page.getByPlaceholder("Model name").fill("Qwen3");
-  await page.getByRole("button", { name: "Add Model" }).click();
+  await page.getByRole("button", { name: "添加模型" }).click();
   await page.getByRole("button", { name: "Test Connection" }).click();
   await expect(page.getByText("连接成功：12ms")).toBeVisible();
 });

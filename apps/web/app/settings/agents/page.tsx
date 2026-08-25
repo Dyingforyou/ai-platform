@@ -1,87 +1,68 @@
 "use client";
+
 import { useEffect, useState, type FormEvent } from "react";
+import { AppShell, SettingsHeader } from "../../../components/app-shell";
 import { api } from "../../../lib/api";
-type Agent = {
-  id: string;
-  name: string;
-  description: string;
-  version: number;
-  model_name: string;
-};
+
+type Agent = { id: string; name: string; description: string; version: number; model_name: string };
 type Model = { id: string; name: string };
 type Skill = { version_id: string; name: string; status: string };
+
 export default function Agents() {
-  const [agents, setAgents] = useState<Agent[]>([]),
-    [models, setModels] = useState<Model[]>([]),
-    [skills, setSkills] = useState<Skill[]>([]);
+  const [agents, setAgents] = useState<Agent[]>([]);
+  const [models, setModels] = useState<Model[]>([]);
+  const [skills, setSkills] = useState<Skill[]>([]);
+  const [message, setMessage] = useState("");
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
+
   const load = async () => {
-    const [a, m, s] = await Promise.all([
-      api<Agent[]>("/agents"),
-      api<Model[]>("/models"),
-      api<Skill[]>("/skills"),
-    ]);
-    setAgents(a);
-    setModels(m);
-    setSkills(s);
+    const [agentList, modelList, skillList] = await Promise.all([api<Agent[]>("/agents"), api<Model[]>("/models"), api<Skill[]>("/skills")]);
+    setAgents(agentList); setModels(modelList); setSkills(skillList);
   };
-  useEffect(() => {
-    void load();
-  }, []);
-  async function create(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault();
-    const f = new FormData(e.currentTarget);
-    const agent = await api<Agent>("/admin/agents", {
-      method: "POST",
-      body: JSON.stringify({
-        name: f.get("name"),
-        description: f.get("description"),
-      }),
-    });
-    const version = await api<{ id: string }>(
-      `/admin/agents/${agent.id}/versions`,
-      {
-        method: "POST",
-        body: JSON.stringify({
-          modelId: f.get("modelId"),
-          systemPrompt: f.get("systemPrompt"),
-          skillVersionIds: skills
-            .filter((s) => s.status === "production")
-            .map((s) => s.version_id),
-        }),
-      },
-    );
-    await api(`/admin/agents/${agent.id}/versions/${version.id}/publish`, {
-      method: "POST",
-    });
-    await load();
+  useEffect(() => { void load(); }, []);
+
+  async function create(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault(); setSaving(true); setMessage(""); setError("");
+    const form = new FormData(event.currentTarget);
+    try {
+      const agent = await api<Agent>("/admin/agents", { method: "POST", body: JSON.stringify({ name: form.get("name"), description: form.get("description") }) });
+      const version = await api<{ id: string }>(`/admin/agents/${agent.id}/versions`, { method: "POST", body: JSON.stringify({ modelId: form.get("modelId"), systemPrompt: form.get("systemPrompt"), skillVersionIds: skills.filter((skill) => skill.status === "production").map((skill) => skill.version_id) }) });
+      await api(`/admin/agents/${agent.id}/versions/${version.id}/publish`, { method: "POST" });
+      await load(); event.currentTarget.reset(); setMessage("智能体版本已创建并发布。 ");
+    } catch (reason) { setError(reason instanceof Error ? reason.message : "创建失败"); }
+    finally { setSaving(false); }
   }
+
   return (
-    <main>
-      <a href="/chat">← Chat</a>
-      <h1>Agents</h1>
-      {agents.map((a) => (
-        <div className="card" key={a.id}>
-          <b>
-            {a.name} v{a.version}
-          </b>
-          <span>{a.description}</span>
-          <code>{a.model_name}</code>
-        </div>
-      ))}
-      <form onSubmit={create}>
-        <h2>Create Agent Version</h2>
-        <input name="name" placeholder="Agent name" required />
-        <input name="description" placeholder="Description" required />
-        <select name="modelId" required>
-          {models.map((m) => (
-            <option value={m.id} key={m.id}>
-              {m.name}
-            </option>
-          ))}
-        </select>
-        <textarea name="systemPrompt" placeholder="System prompt" required />
-        <button>Create and Publish</button>
-      </form>
-    </main>
+    <AppShell><main className="settings-page">
+      <SettingsHeader eyebrow="ORCHESTRATION" title="智能体" description="组合模型、系统指令与企业技能，构建面向业务的 AI 助手。" />
+      {(message || error) && <div className={`toast ${error ? "error" : "success"}`}>{error || message}</div>}
+      <div className="settings-grid agents-layout">
+        <section className="panel">
+          <div className="panel-heading"><div><h2>已发布智能体</h2><p>可供用户发起对话的生产版本</p></div><span className="count-badge">{agents.length}</span></div>
+          <div className="agent-list">
+            {agents.map((agent, index) => (
+              <article className="agent-card" key={agent.id}>
+                <div className={`agent-avatar large tone-${index % 3}`}>✦</div>
+                <div className="resource-info"><div className="title-line"><h3>{agent.name}</h3><span className="state-tag production"><i /> Production</span></div><p>{agent.description}</p><div className="agent-meta"><span>v{agent.version}</span><span>⬡ {agent.model_name}</span></div></div>
+              </article>
+            ))}
+            {!agents.length && <div className="empty-resource"><span>◇</span><h3>还没有智能体</h3><p>使用右侧表单创建并发布第一个版本。</p></div>}
+          </div>
+        </section>
+        <section className="panel form-panel">
+          <div className="panel-heading"><div><h2>创建智能体</h2><p>发布后即可在对话工作台使用</p></div></div>
+          <form className="stack-form" onSubmit={create}>
+            <label>名称<input name="name" placeholder="例如：经营分析助手" required /></label>
+            <label>描述<input name="description" placeholder="说明它擅长解决什么问题" required /></label>
+            <label>基础模型<select name="modelId" required defaultValue=""><option value="" disabled>选择已连接的模型</option>{models.map((model) => <option value={model.id} key={model.id}>{model.name}</option>)}</select></label>
+            <label>系统指令<textarea name="systemPrompt" placeholder="定义智能体的角色、边界和输出要求…" rows={6} required /></label>
+            <div className="attached-skills"><span>自动挂载生产技能</span><strong>{skills.filter((skill) => skill.status === "production").length} 个</strong></div>
+            <button className="primary-button" disabled={saving || !models.length}>{saving ? "正在发布…" : "创建并发布"}</button>
+          </form>
+        </section>
+      </div>
+    </main></AppShell>
   );
 }

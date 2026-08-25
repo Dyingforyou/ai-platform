@@ -1,10 +1,23 @@
+"use client";
+
+import { useEffect } from "react";
+import { useRouter } from "next/navigation";
+import { api } from "../lib/api";
+
 export default function HomePage() {
+  const router = useRouter();
+
+  useEffect(() => {
+    void api("/me")
+      .then(() => router.replace("/chat"))
+      .catch(() => router.replace("/login"));
+  }, [router]);
+
   return (
-    <main>
-      <p className="eyebrow">Enterprise AI Platform</p>
-      <h1>企业 AI 能力平台</h1>
-      <p>Milestone 0 基础环境已就绪。对话、模型与 Skill 能力将在后续里程碑接入。</p>
-      <a href="http://localhost:3001/api/v1/health">检查 API 健康状态</a>
+    <main className="route-loader">
+      <span className="brand-mark">E</span>
+      <div className="loader-ring" />
+      <p>正在进入 Enterprise AI…</p>
     </main>
   );
 }
