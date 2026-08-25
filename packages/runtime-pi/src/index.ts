@@ -13,7 +13,19 @@ import type {
   RuntimeSession,
   RuntimeSessionInput,
 } from "@enterprise-ai/runtime-api";
-import { cp, mkdir, writeFile } from "node:fs/promises";
+import { access, chmod, constants, cp, mkdir, writeFile } from "node:fs/promises";
+
+async function writeReadonlyFile(filePath: string, content: string) {
+  try {
+    await access(filePath, constants.F_OK);
+    await chmod(filePath, 0o644);
+  } catch {
+    // file does not exist yet
+  }
+  await writeFile(filePath, content, { mode: 0o644 });
+  await chmod(filePath, 0o444);
+}
+
 export class PiRuntimeAdapter implements RuntimeAdapter {
   async createSession(input: RuntimeSessionInput): Promise<RuntimeSession> {
     const root = process.env.RUNTIME_DATA_DIR ?? "/tmp/enterprise-ai-runtime";
@@ -22,9 +34,9 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
     for (const s of input.skills) {
       const baseDir = `${cwd}/skills/${s.name}`;
       await mkdir(baseDir, { recursive: true });
-      if (s.sourceDir) await cp(s.sourceDir, baseDir, { recursive: true, force: false });
+      if (s.sourceDir) await cp(s.sourceDir, baseDir, { recursive: true, force: true });
       const filePath = `${baseDir}/SKILL.md`;
-      await writeFile(filePath, s.skillMd, { mode: 0o444 });
+      await writeReadonlyFile(filePath, s.skillMd);
       skills.push({
         name: s.name,
         description: s.description,
@@ -125,13 +137,6 @@ export class PiRuntimeAdapter implements RuntimeAdapter {
       }
     });
     yield { type: "run.started", runId: input.runId };
-    if (state.input.skills[0])
-      yield {
-        type: "skill.used",
-        runId: input.runId,
-        skillId: state.input.skills[0].id,
-        skillVersionId: state.input.skills[0].versionId,
-      };
     const transcript = state.input.history
       .map((m) => `${m.role}: ${m.text}`)
       .join("\n");

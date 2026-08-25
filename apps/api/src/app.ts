@@ -50,13 +50,14 @@ class RunEvents {
     {
       events: RuntimeEvent[];
       listeners: Set<(e: RuntimeEvent) => void>;
+      closers: Set<() => void>;
       done: boolean;
     }
   >();
   state(id: string) {
     let s = this.streams.get(id);
     if (!s) {
-      s = { events: [], listeners: new Set(), done: false };
+      s = { events: [], listeners: new Set(), closers: new Set(), done: false };
       this.streams.set(id, s);
     }
     return s;
@@ -66,6 +67,11 @@ class RunEvents {
     s.events.push(e);
     if (e.type === "run.completed" || e.type === "runtime.error") s.done = true;
     for (const l of s.listeners) l(e);
+    if (s.done) {
+      for (const close of s.closers) close();
+      s.listeners.clear();
+      s.closers.clear();
+    }
   }
 }
 const eventName = (e: RuntimeEvent) =>
@@ -98,7 +104,7 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
         : caught instanceof z.ZodError
           ? "VALIDATION_ERROR"
           : "INTERNAL_ERROR";
-    request.log.error({ err: code }, "request failed");
+    request.log.error({ err: code, detail: caught.message }, "request failed");
     reply
       .status(errors[code] ?? 500)
       .send({
@@ -415,6 +421,7 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
         runId: run.id,
         message,
       })) {
+        if (event.type === "run.completed") continue;
         bus.emit(run.id, event);
         if (event.type === "assistant.delta") text += event.delta;
         if (event.type === "assistant.completed") text = event.text;
@@ -425,6 +432,7 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
       if (latest?.status === "cancelled") return;
       await repository.saveAssistant(run.id, text);
       await repository.setRun(run.id, "completed");
+      bus.emit(run.id, { type: "run.completed", runId: run.id });
     } catch (error) {
       await repository.setRun(
         run.id,
@@ -466,10 +474,12 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
       throw new Error("RUN_NOT_FOUND");
     reply.hijack();
     reply.raw.writeHead(200, {
-      "content-type": "text/event-stream",
-      "cache-control": "no-cache",
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "no-cache, no-transform",
       connection: "keep-alive",
+      "x-accel-buffering": "no",
     });
+    reply.raw.write(":\n\n");
     const state = bus.state(id);
     const write = (e: RuntimeEvent) =>
       reply.raw.write(`event: ${eventName(e)}\ndata: ${JSON.stringify(e)}\n\n`);
@@ -478,8 +488,14 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
       reply.raw.end();
       return;
     }
+    const close = () => {
+      state.listeners.delete(write);
+      state.closers.delete(close);
+      if (!reply.raw.writableEnded) reply.raw.end();
+    };
     state.listeners.add(write);
-    req.raw.on("close", () => state.listeners.delete(write));
+    state.closers.add(close);
+    req.raw.on("close", close);
   });
   return app;
 }

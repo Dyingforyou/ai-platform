@@ -14,6 +14,13 @@ type Message = {
   content: { type?: string; text?: string; skillId?: string };
 };
 
+function localId() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `local-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
 export default function Chat() {
   const [agents, setAgents] = useState<Agent[]>([]);
   const [conversations, setConversations] = useState<Conversation[]>([]);
@@ -68,7 +75,7 @@ export default function Chat() {
     setError("");
     setMessages((items) => [
       ...items,
-      { id: crypto.randomUUID(), role: "user", content: { text: value } },
+      { id: localId(), role: "user", content: { text: value } },
     ]);
     try {
       const started = await api<{ runId: string; eventsUrl: string }>(
@@ -77,21 +84,34 @@ export default function Chat() {
       );
       setRun(started.runId);
       setStream("");
+      let finished = false;
       const events = new EventSource(started.eventsUrl);
-      events.addEventListener("assistant.delta", (event) =>
-        setStream((previous) => previous + JSON.parse((event as MessageEvent).data).delta),
-      );
-      events.addEventListener("run.completed", () => {
+      const finish = () => {
+        if (finished) return;
+        finished = true;
         events.close();
         setRun(undefined);
+      };
+      events.addEventListener("assistant.delta", (event) => {
+        try {
+          const delta = JSON.parse((event as MessageEvent).data).delta;
+          if (typeof delta === "string") setStream((previous) => previous + delta);
+        } catch {
+          /* ignore malformed proxy chunks */
+        }
+      });
+      events.addEventListener("run.completed", () => {
+        finish();
         void open(current);
         void api<Conversation[]>("/conversations").then(setConversations);
       });
       events.addEventListener("run.failed", () => {
-        events.close();
-        setRun(undefined);
+        finish();
         setError("生成失败，请检查模型连接后重试。");
       });
+      events.onerror = () => {
+        if (finished) events.close();
+      };
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "发送失败");
     }
@@ -161,16 +181,14 @@ export default function Chat() {
                 )}
               </div>
             )}
-            {messages.map((message) => (
+            {messages
+              .filter((message) => message.content.type !== "skill")
+              .map((message) => (
               <article className={`message ${message.role}`} key={message.id}>
                 <div className="message-avatar">{message.role === "user" ? "你" : "✦"}</div>
                 <div className="message-body">
                   <b>{message.role === "user" ? "你" : agents[0]?.name ?? "AI"}</b>
-                  {message.content.type === "skill" ? (
-                    <span className="skill-badge">⌁ Skill · {message.content.skillId}</span>
-                  ) : (
-                    <ReactMarkdown>{message.content.text ?? ""}</ReactMarkdown>
-                  )}
+                  <ReactMarkdown>{message.content.text ?? ""}</ReactMarkdown>
                 </div>
               </article>
             ))}
