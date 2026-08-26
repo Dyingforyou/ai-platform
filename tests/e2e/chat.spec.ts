@@ -1,7 +1,6 @@
 import { expect, test } from "@playwright/test";
 
 test("login, stream chat, and restore messages after refresh", async ({ page, context }) => {
-  const agent = { id: "00000000-0000-4000-8000-000000000001", name: "General Assistant", model_name: "Mock Local Model" };
   let conversations: Array<Record<string, string>> = [];
   const messages: Array<Record<string, unknown>> = [];
   await context.addCookies([{ name: "eai_csrf", value: "x", domain: "127.0.0.1", path: "/" }]);
@@ -21,7 +20,13 @@ test("login, stream chat, and restore messages after refresh", async ({ page, co
     if (url.endsWith("/models")) return route.fulfill({ json: [{ id: "m1", name: "Mock Local Model", model_name: "mock-local" }] });
     if (url.endsWith("/skills")) return route.fulfill({ json: [] });
     if (url.endsWith("/conversations") && method === "GET") return route.fulfill({ json: conversations });
-    if (url.endsWith("/conversations") && method === "POST") { const conversation = { id: "c1", title: "New Conversation", agent_name: agent.name }; conversations = [conversation]; return route.fulfill({ json: conversation }); }
+    if (url.endsWith("/conversations") && method === "POST") {
+      const conversation = { id: "c1", title: "New Conversation", agent_name: "普通对话", type: "general", model_id: "m1", model_name: "Mock Local Model" };
+      conversations = [conversation];
+      return route.fulfill({ json: conversation });
+    }
+    if (url.includes("/conversations/c1/skills")) return route.fulfill({ json: [] });
+    if (url.match(/\/conversations\/c1$/) && method === "GET") return route.fulfill({ json: conversations[0] ?? { id: "c1", title: "New Conversation", agent_name: "普通对话", type: "general", model_id: "m1", model_name: "Mock Local Model" } });
     if (url.endsWith("/messages")) return route.fulfill({ json: messages });
     if (url.endsWith("/runs") && method === "POST") { messages.push({ id: "m1", role: "user", content: { text: "hello" } }, { id: "m2", role: "assistant", content: { text: "Fake AI response" } }); return route.fulfill({ status: 202, json: { runId: "r1", eventsUrl: "/api/v1/runs/r1/events" } }); }
     return route.fulfill({ json: { ok: true } });
@@ -32,8 +37,7 @@ test("login, stream chat, and restore messages after refresh", async ({ page, co
   await page.getByRole("button", { name: "登录" }).click();
   await expect(page).toHaveURL(/chat/, { timeout: 30_000 });
   await page.getByRole("button", { name: /新建对话/ }).click();
-  await page.getByRole("button", { name: "创建对话" }).click();
-  await page.getByPlaceholder("输入消息…").fill("hello");
+  await page.getByPlaceholder(/输入消息/).fill("hello");
   await page.getByRole("button", { name: "Send" }).click();
   await expect(page.getByText("Fake AI response")).toBeVisible();
   for (let index = 0; index < 35; index += 1) messages.push({ id: `history-${index}`, role: "assistant", content: { text: `历史消息 ${index}：这是一段用于验证独立滚动容器的较长内容。` } });

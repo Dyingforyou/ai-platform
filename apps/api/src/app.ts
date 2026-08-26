@@ -2,8 +2,9 @@ import cookie from "@fastify/cookie";
 import multipart from "@fastify/multipart";
 import rateLimit from "@fastify/rate-limit";
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
-import { dirname, resolve, sep } from "node:path";
+import { createReadStream } from "node:fs";
+import { cp, mkdir, writeFile } from "node:fs/promises";
+import { basename, dirname, resolve, sep } from "node:path";
 import Fastify, {
   type FastifyInstance,
   type FastifyReply,
@@ -16,11 +17,24 @@ import { z } from "zod";
 import { FakeRuntimeAdapter } from "@enterprise-ai/testkit";
 import type {
   RuntimeAdapter,
+  RuntimeContentPart,
   RuntimeEvent,
   RuntimeMessage,
   RuntimeSession,
 } from "@enterprise-ai/runtime-api";
 import type { PlatformRepository } from "./repository.js";
+import {
+  assertAttachmentSize,
+  classifyAttachment,
+  extractAttachmentText,
+  readAttachmentAsDataUrl,
+  storeAttachmentFile,
+} from "./attachments.js";
+import {
+  listNewWorkspaceArtifacts,
+  listWorkspaceArtifacts,
+  openWorkspaceFile,
+} from "./workspace.js";
 
 type User = {
   id: string;
@@ -125,7 +139,7 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
       process.env.COOKIE_SECRET ??
       "development-cookie-secret-change-me-32",
   });
-  app.register(multipart, { limits: { fileSize: 1024 * 1024, files: 1 } });
+  app.register(multipart, { limits: { fileSize: 10 * 1024 * 1024, files: 8 } });
   app.register(rateLimit, { global: false });
   app.setErrorHandler((error, request, reply) => {
     const caught = error instanceof Error ? error : new Error("Unknown error");
@@ -384,6 +398,68 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
       return repo.publishSkill(p.id, p.versionId);
     },
   );
+  app.patch("/api/v1/admin/skills/:id", { preHandler: admin }, async (req) => {
+    const body = z
+      .object({
+        name: z.string().min(1).max(160).optional(),
+        description: z.string().min(1).optional(),
+      })
+      .parse(req.body);
+    const skill = await repo.updateSkill((req.params as { id: string }).id, body);
+    if (!skill) throw new Error("NOT_FOUND");
+    return skill;
+  });
+  app.post("/api/v1/admin/skills/:id/versions", { preHandler: admin }, async (req) => {
+    const skillId = (req.params as { id: string }).id;
+    const body = z
+      .object({
+        version: z.string().min(1).max(40),
+        skillMd: z.string().min(1).max(512_000),
+        name: z.string().min(1).max(160).optional(),
+        description: z.string().min(1).optional(),
+      })
+      .parse(req.body);
+    if (body.name || body.description) {
+      await repo.updateSkill(skillId, {
+        name: body.name,
+        description: body.description,
+      });
+    }
+    const digest = createHash("sha256").update(body.skillMd).digest("hex");
+    return repo.createDraftSkillVersion(skillId, {
+      version: body.version,
+      skillMd: body.skillMd,
+      digest,
+      userId: req.currentUser!.id,
+    });
+  });
+  app.patch(
+    "/api/v1/admin/skills/:id/versions/:versionId",
+    { preHandler: admin },
+    async (req) => {
+      const p = req.params as { id: string; versionId: string };
+      const body = z
+        .object({
+          version: z.string().min(1).max(40).optional(),
+          skillMd: z.string().min(1).max(512_000),
+          name: z.string().min(1).max(160).optional(),
+          description: z.string().min(1).optional(),
+        })
+        .parse(req.body);
+      if (body.name || body.description) {
+        await repo.updateSkill(p.id, {
+          name: body.name,
+          description: body.description,
+        });
+      }
+      const digest = createHash("sha256").update(body.skillMd).digest("hex");
+      return repo.updateDraftSkillVersion(p.id, p.versionId, {
+        skillMd: body.skillMd,
+        version: body.version,
+        digest,
+      });
+    },
+  );
   app.post("/api/v1/conversations", async (req) => {
     const body = z.union([
       z.object({ type: z.literal("general"), modelId: z.string().uuid(), skillVersionIds: z.array(z.string().uuid()).default([]) }),
@@ -406,6 +482,30 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
     if (!c) throw new Error("NOT_FOUND");
     return c;
   });
+  app.patch("/api/v1/conversations/:id", async (req) => {
+    const body = z.object({ modelId: z.string().uuid().optional() }).parse(req.body);
+    return repo.updateGeneralConversation(
+      (req.params as { id: string }).id,
+      req.currentUser!.id,
+      body,
+    );
+  });
+  app.get("/api/v1/conversations/:id/skills", async (req) =>
+    repo.conversationSkills(
+      (req.params as { id: string }).id,
+      req.currentUser!.id,
+    ),
+  );
+  app.put("/api/v1/conversations/:id/skills", async (req) => {
+    const body = z
+      .object({ skillVersionIds: z.array(z.string().uuid()) })
+      .parse(req.body);
+    return repo.setConversationSkills(
+      (req.params as { id: string }).id,
+      req.currentUser!.id,
+      body.skillVersionIds,
+    );
+  });
   app.delete("/api/v1/conversations/:id", async (req) => {
     if (
       !(await repo.deleteConversation(
@@ -424,31 +524,196 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
     if (!m) throw new Error("NOT_FOUND");
     return m;
   });
+  app.post("/api/v1/conversations/:id/attachments", async (req) => {
+    const conversationId = (req.params as { id: string }).id;
+    const c = await repo.conversation(conversationId, req.currentUser!.id);
+    if (!c) throw new Error("NOT_FOUND");
+    const file = await req.file();
+    if (!file) throw new Error("VALIDATION_ERROR");
+    const buffer = await file.toBuffer();
+    assertAttachmentSize(buffer.byteLength);
+    const mime = file.mimetype || "application/octet-stream";
+    const kind = classifyAttachment(mime, file.filename);
+    if (!kind) throw new Error("VALIDATION_ERROR");
+    const stored = await storeAttachmentFile(conversationId, file.filename, buffer);
+    const extractedText = kind === "text"
+      ? await extractAttachmentText(mime, file.filename, buffer)
+      : null;
+    const row = await repo.createAttachment({
+      conversationId,
+      userId: req.currentUser!.id,
+      filename: file.filename,
+      mime,
+      size: buffer.byteLength,
+      storagePath: stored.storagePath,
+      kind,
+      extractedText,
+    });
+    if (!row) throw new Error("INTERNAL_ERROR");
+    return {
+      id: row.id,
+      filename: row.filename,
+      mime: row.mime,
+      size: row.size,
+      kind: row.kind,
+      url: `/api/v1/conversations/${conversationId}/attachments/${row.id}`,
+    };
+  });
+  app.get("/api/v1/conversations/:id/attachments/:attachmentId", async (req, reply) => {
+    const p = req.params as { id: string; attachmentId: string };
+    const c = await repo.conversation(p.id, req.currentUser!.id);
+    if (!c) throw new Error("NOT_FOUND");
+    const attachment = await repo.attachment(p.attachmentId, req.currentUser!.id);
+    if (!attachment || attachment.conversation_id !== p.id) throw new Error("NOT_FOUND");
+    reply.header("content-type", attachment.mime);
+    reply.header(
+      "content-disposition",
+      `inline; filename="${String(attachment.filename).replace(/"/g, "")}"`,
+    );
+    return reply.send(createReadStream(attachment.storage_path));
+  });
+  app.get("/api/v1/conversations/:id/workspace", async (req) => {
+    const id = (req.params as { id: string }).id;
+    if (!(await repo.conversation(id, req.currentUser!.id))) throw new Error("NOT_FOUND");
+    return listWorkspaceArtifacts(id);
+  });
+  app.get("/api/v1/conversations/:id/workspace/*", async (req, reply) => {
+    const id = (req.params as { id: string; "*": string }).id;
+    const rel = (req.params as { "*": string })["*"];
+    if (!(await repo.conversation(id, req.currentUser!.id))) throw new Error("NOT_FOUND");
+    if (!rel) throw new Error("NOT_FOUND");
+    const file = openWorkspaceFile(id, decodeURIComponent(rel));
+    reply.header(
+      "content-disposition",
+      `attachment; filename*=UTF-8''${encodeURIComponent(file.filename)}`,
+    );
+    return reply.send(file.stream);
+  });
   app.post("/api/v1/conversations/:conversationId/runs", async (req, reply) => {
     const p = req.params as { conversationId: string };
-    const { message } = z
-      .object({ message: z.string().min(1).max(32000) })
+    const body = z
+      .object({
+        message: z.string().max(32000).default(""),
+        attachmentIds: z.array(z.string().uuid()).max(8).default([]),
+      })
       .parse(req.body);
+    if (!body.message.trim() && !body.attachmentIds.length) {
+      throw new Error("VALIDATION_ERROR");
+    }
+    const attachments = await repo.attachmentsByIds(
+      p.conversationId,
+      req.currentUser!.id,
+      body.attachmentIds,
+    );
+    if (attachments.length !== body.attachmentIds.length) throw new Error("NOT_FOUND");
+    const content =
+      attachments.length > 0
+        ? {
+            type: "multipart",
+            text: body.message,
+            attachments: attachments.map((a: any) => ({
+              id: a.id,
+              filename: a.filename,
+              mime: a.mime,
+              kind: a.kind,
+            })),
+          }
+        : { type: "text", text: body.message };
     const run = await repo.startRun(
       p.conversationId,
       req.currentUser!.id,
-      message,
+      body.message.trim() || attachments.map((a: any) => a.filename).join(", "),
+      content,
     );
-    void execute(run, req.currentUser!.id, message);
+    void execute(run, req.currentUser!.id, body.message, attachments as any[]);
     return reply
       .status(202)
       .send({ runId: run.id, eventsUrl: `/api/v1/runs/${run.id}/events` });
   });
-  async function execute(run: any, userId: string, message: string) {
+  async function buildPartsFromAttachments(attachments: any[]): Promise<{
+    textExtras: string[];
+    parts: RuntimeContentPart[];
+  }> {
+    const textExtras: string[] = [];
+    const parts: RuntimeContentPart[] = [];
+    for (const attachment of attachments) {
+      if (attachment.kind === "image") {
+        const url = await readAttachmentAsDataUrl(
+          attachment.mime,
+          attachment.storage_path,
+        );
+        parts.push({ type: "image_url", image_url: { url } });
+        textExtras.push(`[Image attached: ${attachment.filename}]`);
+      } else {
+        const extracted =
+          attachment.extracted_text ||
+          `[Attached file: ${attachment.filename}]`;
+        textExtras.push(`Attached file ${attachment.filename}:\n${extracted}`);
+      }
+    }
+    return { textExtras, parts };
+  }
+  async function execute(
+    run: any,
+    userId: string,
+    message: string,
+    runAttachments: any[] = [],
+  ) {
     let session: RuntimeSession | undefined;
     try {
       await repository.setRun(run.id, "running");
       const c: any = await repository.conversation(run.conversation_id, userId);
-      const history: any[] =
+      const historyRows: any[] =
         (await repository.messages(run.conversation_id, userId)) ?? [];
       const skills: any[] = c.type === "general"
         ? await repository.skillsForConversation(c.id)
         : await repository.skillsForAgentVersion(c.agent_version_id);
+      const history: RuntimeMessage[] = [];
+      for (const m of historyRows.slice(0, -1)) {
+        if (m.content?.type === "skill") continue;
+        if (m.role !== "user" && m.role !== "assistant" && m.role !== "system") continue;
+        const text = typeof m.content?.text === "string" ? m.content.text : "";
+        if (m.content?.type === "multipart" && Array.isArray(m.content.attachments)) {
+          const ids = m.content.attachments.map((a: any) => a.id).filter(Boolean);
+          const rows = await repository.attachmentsByIds(c.id, userId, ids);
+          const built = await buildPartsFromAttachments(rows as any[]);
+          history.push({
+            role: m.role,
+            text: [text, ...built.textExtras].filter(Boolean).join("\n\n"),
+            parts: built.parts,
+          });
+          continue;
+        }
+        if (!text) continue;
+        history.push({ role: m.role, text });
+      }
+      const current = await buildPartsFromAttachments(runAttachments);
+      const workspaceRoot = resolve(
+        process.env.RUNTIME_DATA_DIR ?? "/tmp/enterprise-ai-runtime",
+        c.id,
+      );
+      const uploadsDir = resolve(workspaceRoot, "uploads");
+      await mkdir(uploadsDir, { recursive: true });
+      const workspaceFiles: Array<{ filename: string; relativePath: string }> = [];
+      for (const attachment of runAttachments as any[]) {
+        const safeName = String(attachment.filename || "file")
+          .replace(/[^\w.\-()+ ]+/g, "_")
+          .slice(0, 180);
+        const target = resolve(uploadsDir, `${attachment.id}-${safeName}`);
+        await cp(attachment.storage_path, target);
+        workspaceFiles.push({
+          filename: attachment.filename,
+          relativePath: `uploads/${basename(target)}`,
+        });
+      }
+      const fileNote = workspaceFiles.length
+        ? `\n\n[Workspace files]\n${workspaceFiles
+            .map((file) => `- ${file.relativePath}`)
+            .join("\n")}`
+        : "";
+      const userMessage = [message, ...current.textExtras, fileNote]
+        .filter(Boolean)
+        .join("\n\n");
       session = await runtime.createSession({
         conversationId: c.id,
         agentVersion: { id: c.agent_version_id ?? `general:${c.id}`, systemPrompt: c.system_prompt },
@@ -466,18 +731,16 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
           skillMd: s.skill_md,
           sourceDir: s.manifest_json?.packagePath,
         })),
-        history: history
-          .slice(0, -1)
-          .filter((m) => typeof m.content?.text === "string")
-          .map(
-            (m) => ({ role: m.role, text: m.content.text }) as RuntimeMessage,
-          ),
+        history,
+        workspaceFiles,
       });
       active.set(run.id, { session, runId: run.id });
+      const runStartedAt = Date.now();
       let text = "";
       for await (const event of runtime.run(session, {
         runId: run.id,
-        message,
+        message: userMessage || "请查看附件并使用可用工具。",
+        parts: current.parts,
       })) {
         if (event.type === "run.completed") continue;
         bus.emit(run.id, event);
@@ -488,7 +751,22 @@ export function buildApp(options: AppOptions = {}): FastifyInstance {
       }
       const latest = await repository.run(run.id, userId);
       if (latest?.status === "cancelled") return;
-      await repository.saveAssistant(run.id, text);
+      const artifacts = (await listNewWorkspaceArtifacts(c.id, runStartedAt)).map(
+        (file) => ({
+          path: file.path,
+          filename: file.filename,
+          size: file.size,
+          url: file.url,
+        }),
+      );
+      if (artifacts.length) {
+        bus.emit(run.id, {
+          type: "artifacts.ready",
+          runId: run.id,
+          artifacts,
+        });
+      }
+      await repository.saveAssistant(run.id, text, artifacts);
       await repository.setRun(run.id, "completed");
       bus.emit(run.id, { type: "run.completed", runId: run.id });
     } catch (error) {
